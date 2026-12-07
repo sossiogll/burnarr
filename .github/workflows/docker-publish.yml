@@ -4,15 +4,40 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  build-and-push:
+  # I test girano nello stage "test" del Dockerfile, con gli strumenti dell'immagine pubblicata (tests/README.md).
+  test:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: test
+          load: true
+          tags: burnarr-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - run: docker run --rm burnarr-test
+
+  # Watchtower porta in produzione ogni immagine nuova: si pubblica solo se i test sono verdi.
+  build-and-push:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 

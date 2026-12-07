@@ -1,0 +1,3 @@
+#!/bin/sh
+# Finto eject: il drive resta vuoto.
+echo empty > "${FAKE_DRIVE_DIR:-/fake}/state"; exit 0
