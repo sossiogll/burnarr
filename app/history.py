@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sqlite3
 import threading
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from datetime import datetime
+from typing import Iterable, Iterator, Optional
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +27,8 @@ CREATE TABLE IF NOT EXISTS burns (
     status        TEXT    NOT NULL,
     duration_sec  INTEGER,
     log_path      TEXT,
-    error         TEXT
+    error         TEXT,
+    error_code    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_burns_started ON burns(started_at DESC);
 """
@@ -53,8 +56,20 @@ def init_db() -> None:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     with _lock, _connect() as conn:
         conn.executescript(_SCHEMA)
+        _add_error_code(conn)
     _initialized = True
     log.info("Database storico inizializzato: %s", DB_PATH)
+
+
+def _add_error_code(conn: sqlite3.Connection) -> None:
+    """Migrazione: la colonna `error_code` nei database creati prima che esistesse. Prima, una copia del file."""
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(burns)")}
+    if "error_code" in columns:
+        return
+    backup = f"{DB_PATH}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(DB_PATH, backup)
+    conn.execute("ALTER TABLE burns ADD COLUMN error_code TEXT")
+    log.info("Storico: aggiunta la colonna error_code (copia di prima in %s)", backup)
 
 
 def add_burn(
@@ -89,6 +104,7 @@ def finish_burn(
     status: str,
     duration_sec: int,
     error: Optional[str] = None,
+    error_code: Optional[str] = None,
 ) -> None:
     """Aggiorna il record di una masterizzazione completata."""
     init_db()
@@ -96,11 +112,27 @@ def finish_burn(
         conn.execute(
             """
             UPDATE burns
-               SET ended_at = ?, status = ?, duration_sec = ?, error = ?
+               SET ended_at = ?, status = ?, duration_sec = ?, error = ?, error_code = ?
              WHERE id = ?
             """,
-            (ended_at, status, duration_sec, error, burn_id),
+            (ended_at, status, duration_sec, error, error_code, burn_id),
         )
+
+
+def close_unfinished(statuses: Iterable[str], *, ended_at: str, error: str, error_code: str) -> int:
+    """Chiude con un errore i record rimasti in uno degli stati `statuses`. Restituisce quanti."""
+    statuses = list(statuses)
+    init_db()
+    with _lock, _connect() as conn:
+        cur = conn.execute(
+            f"""
+            UPDATE burns
+               SET ended_at = ?, status = 'error', error = ?, error_code = ?
+             WHERE status IN ({",".join("?" * len(statuses))})
+            """,
+            (ended_at, error, error_code, *statuses),
+        )
+        return cur.rowcount
 
 
 def list_burns(limit: int = 20) -> list[dict]:

@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import history, staging
-from .drive import DRIVE_DEVICE, eject_drive, get_drive_status
+from .drive import DRIVE_DEVICE, eject_drive, invalidate_status, read_status
+from .errors import BurnarrError
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +34,8 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ---------- Stato job ----------
+
+ACTIVE_STATUSES = ("queued", "preparing", "building", "burning", "verifying")
 
 @dataclass
 class BurnJob:
@@ -50,6 +53,7 @@ class BurnJob:
     eta_seconds: Optional[int] = None
     message: str = ""
     error: Optional[str] = None
+    error_code: Optional[str] = None
     log_path: Optional[str] = None
     history_id: Optional[int] = None
 
@@ -77,6 +81,7 @@ class BurnJob:
             "eta_seconds": self.eta_seconds,
             "message": self.message,
             "error": self.error,
+            "error_code": self.error_code,
             "log_path": self.log_path,
             "history_id": self.history_id,
             "started_at": self.started_at,
@@ -87,10 +92,6 @@ class BurnJob:
 
 
 # ---------- Manager ----------
-
-class BurnerError(Exception):
-    """Errore previsto, mostrato all'utente."""
-
 
 class BurnerManager:
     def __init__(self) -> None:
@@ -144,26 +145,35 @@ class BurnerManager:
         return self._current.snapshot() if self._current else None
 
     def is_busy(self) -> bool:
-        return self._current is not None and self._current.status in (
-            "queued",
-            "preparing",
-            "building",
-            "burning",
-            "verifying",
+        return self._current is not None and self._current.status in ACTIVE_STATUSES
+
+    def close_interrupted(self) -> int:
+        """All'avvio: le masterizzazioni rimaste a metà da un riavvio si chiudono con un errore."""
+        return history.close_unfinished(
+            ACTIVE_STATUSES,
+            ended_at=datetime.now(timezone.utc).isoformat(),
+            error="Interrotta da un riavvio di burnarr.",
+            error_code="interrupted",
         )
 
     # ----- Helper validazione drive -----
 
-    def _check_drive_ready(self):
-        drive = get_drive_status()
-        if drive.state != "blank":
-            raise BurnerError(
-                f"Drive non pronto: {drive.message}. "
-                "Inserisci un CD o DVD vergine."
+    @staticmethod
+    def _check_drive_ready():
+        drive = read_status(max_age=0)
+        if drive.state == "empty":
+            raise BurnarrError("no_medium", "Nessun disco nel drive. Inserisci un CD o DVD vergine.")
+        if drive.state == "error":
+            raise BurnarrError("drive_error", drive.message)
+        if drive.state != "blank" or drive.family not in ("cd", "dvd"):
+            raise BurnarrError(
+                "medium_not_writable", f"Drive non pronto: {drive.message}. Inserisci un CD o DVD vergine."
             )
-        if drive.family not in ("cd", "dvd"):
-            raise BurnerError("Tipo di disco non riconosciuto.")
         return drive
+
+    def _ensure_idle(self) -> None:
+        if self.is_busy():
+            raise BurnarrError("drive_busy", "È già in corso una masterizzazione.")
 
     @staticmethod
     def _sanitize_label(label: str) -> str:
@@ -184,30 +194,19 @@ class BurnerManager:
         verify: bool = False,
         eject: bool = True,
     ) -> dict:
-        if self.is_busy():
-            raise BurnerError("È già in corso una masterizzazione.")
+        self._ensure_idle()
 
-        if not os.path.isfile(source_path):
-            raise BurnerError(f"File sorgente non trovato: {source_path}")
-
-        drive = get_drive_status()
-        if drive.state != "blank":
-            raise BurnerError(
-                f"Drive non pronto: {drive.message}. "
-                "Inserisci un CD o DVD vergine."
-            )
-
-        if drive.family not in ("cd", "dvd"):
-            raise BurnerError("Tipo di disco non riconosciuto.")
-
-        # Sanity check: ISO non più grande della capacità.
         try:
             source_size = os.path.getsize(source_path)
         except OSError as e:
-            raise BurnerError(f"Impossibile leggere il file sorgente: {e}") from e
+            raise BurnarrError("not_found", "File sorgente non trovato.") from e
 
+        drive = self._check_drive_ready()
+
+        # Sanity check: ISO non più grande della capacità.
         if drive.capacity_bytes and source_size > drive.capacity_bytes:
-            raise BurnerError(
+            raise BurnarrError(
+                "does_not_fit",
                 "Il file è più grande della capacità del disco "
                 f"({source_size // 1024 // 1024} MB vs {drive.capacity_bytes // 1024 // 1024} MB)."
             )
@@ -230,8 +229,7 @@ class BurnerManager:
         )
 
         with self._lock:
-            if self.is_busy():
-                raise BurnerError("È già in corso una masterizzazione.")
+            self._ensure_idle()
             self._current = job
             self._cancel_requested = False
 
@@ -263,20 +261,19 @@ class BurnerManager:
         verify: bool = False,
         eject: bool = True,
     ) -> dict:
-        if self.is_busy():
-            raise BurnerError("È già in corso una masterizzazione.")
+        self._ensure_idle()
 
         if not shutil.which("genisoimage"):
-            raise BurnerError("genisoimage non installato nel container.")
+            raise BurnarrError("internal_error", "genisoimage non installato nel container.")
 
         try:
-            staging_dir = staging.session_dir(staging_id)
+            staging_dir = staging.claim(staging_id)
         except FileNotFoundError as e:
-            raise BurnerError("Sessione di staging non trovata.") from e
+            raise BurnarrError("not_found", "Sessione di staging non trovata.") from e
 
         files = staging.list_files(staging_id)
         if not files:
-            raise BurnerError("Nessun file caricato per la masterizzazione.")
+            raise BurnarrError("invalid_request", "Nessun file caricato per la masterizzazione.")
         total = sum(f["size"] for f in files)
 
         drive = self._check_drive_ready()
@@ -284,7 +281,8 @@ class BurnerManager:
         # Stima generosa: l'overhead ISO9660/Joliet/RockRidge è < 5% per archivi
         # normali, ma ci teniamo larghi col 90% della capacità disponibile.
         if drive.capacity_bytes and total > int(drive.capacity_bytes * 0.92):
-            raise BurnerError(
+            raise BurnarrError(
+                "does_not_fit",
                 "I file occupano troppo spazio per questo disco "
                 f"({total // 1024 // 1024} MB; capacità ~{drive.capacity_bytes // 1024 // 1024} MB). "
                 "Rimuovi qualche file o usa un disco più capiente."
@@ -317,8 +315,7 @@ class BurnerManager:
         )
 
         with self._lock:
-            if self.is_busy():
-                raise BurnerError("È già in corso una masterizzazione.")
+            self._ensure_idle()
             self._current = job
             self._cancel_requested = False
 
@@ -341,27 +338,42 @@ class BurnerManager:
     # ----- Cancel -----
 
     def cancel(self) -> bool:
-        if not self.is_busy():
-            return False
-        self._cancel_requested = True
-        proc = self._proc
-        if proc is None:
-            return False
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
+        """Annulla il job in corso, in qualunque fase. False se non c'è un job da annullare."""
+        with self._lock:
+            if not self.is_busy():
+                return False
+            # Sotto il lock di _spawn: o il processo c'è già e si ferma, o non partirà.
+            self._cancel_requested = True
+            proc = self._proc
+        if proc is not None:
             try:
-                proc.terminate()
-            except Exception:
-                pass
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         return True
+
+    def _spawn(self, cmd: list[str]) -> Optional[subprocess.Popen]:
+        """Avvia un processo del job, o None se il job è stato annullato."""
+        with self._lock:
+            if self._cancel_requested:
+                return None
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                preexec_fn=os.setsid,
+            )
+            return self._proc
 
     # ----- Worker -----
 
     def _build_command(self, job: BurnJob) -> list[str]:
         if job.media_family == "cd":
             if not shutil.which("wodim"):
-                raise BurnerError("wodim non installato nel container.")
+                raise BurnarrError("internal_error", "wodim non installato nel container.")
             cmd = ["wodim", "-v", f"dev={DRIVE_DEVICE}", "driveropts=burnfree", "-dao"]
             if job.speed not in ("auto", "max", ""):
                 cmd.append(f"speed={job.speed}")
@@ -370,7 +382,7 @@ class BurnerManager:
 
         # DVD via growisofs
         if not shutil.which("growisofs"):
-            raise BurnerError("growisofs non installato nel container.")
+            raise BurnarrError("internal_error", "growisofs non installato nel container.")
         cmd = ["growisofs", "-dvd-compat"]
         if job.speed not in ("auto", "max", ""):
             cmd.append(f"-speed={job.speed}")
@@ -386,12 +398,8 @@ class BurnerManager:
                 job.message = "Creazione ISO dai file caricati..."
                 job.progress = 0.0
                 self._publish(job.snapshot())
-                ok = self._build_iso(job, log_file)
-                if not ok:
-                    return  # _build_iso ha già finalizzato l'errore o la cancel
-                if self._cancel_requested:
-                    self._finalize(job, status="cancelled", error="Annullato dall'utente.")
-                    return
+                if not self._build_iso(job, log_file):
+                    return  # _build_iso ha già finalizzato l'errore o l'annullamento
 
             # ---------- Fase 2: masterizzazione ----------
             cmd = self._build_command(job)
@@ -403,28 +411,21 @@ class BurnerManager:
             job.message = "Masterizzazione in corso..."
             self._publish(job.snapshot())
 
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                bufsize=1,
-                universal_newlines=False,  # leggiamo bytes per gestire \r di wodim
-                preexec_fn=os.setsid,
-            )
+            proc = self._spawn(cmd)  # bytes: wodim aggiorna la riga con \r
+            if proc is None:
+                self._finalize(job, status="cancelled", error="Annullato dall'utente.")
+                return
 
-            self._read_progress(job, self._proc, log_file)
-            rc = self._proc.wait()
+            self._read_progress(job, proc, log_file)
+            rc = proc.wait()
             log_file.write(f"\n[exit code: {rc}]\n")
 
             if self._cancel_requested:
                 self._finalize(job, status="cancelled", error="Annullato dall'utente.")
                 return
             if rc != 0:
-                self._finalize(
-                    job,
-                    status="error",
-                    error=self._friendly_error(job, rc),
-                )
+                code, message = self._friendly_error(job, rc)
+                self._finalize(job, status="error", error=message, error_code=code)
                 return
 
             # ---------- Fase 3: verifica opzionale ----------
@@ -434,8 +435,11 @@ class BurnerManager:
                 job.progress = 0.0
                 self._publish(job.snapshot())
                 ok, vmsg = self._verify(job, log_file)
+                if self._cancel_requested:
+                    self._finalize(job, status="cancelled", error="Annullato dall'utente.")
+                    return
                 if not ok:
-                    self._finalize(job, status="error", error=f"Verifica fallita: {vmsg}")
+                    self._finalize(job, status="error", error=f"Verifica fallita: {vmsg}", error_code="verify_failed")
                     return
 
             if job.eject:
@@ -443,13 +447,13 @@ class BurnerManager:
 
             self._finalize(job, status="done")
 
-        except BurnerError as e:
-            log_file.write(f"\n[BurnerError] {e}\n")
-            self._finalize(job, status="error", error=str(e))
+        except BurnarrError as e:
+            log_file.write(f"\n[{e.code}] {e}\n")
+            self._finalize(job, status="error", error=e.message, error_code=e.code)
         except Exception as e:
             log.exception("Errore inatteso nel worker")
             log_file.write(f"\n[Exception] {e}\n")
-            self._finalize(job, status="error", error=f"Errore interno: {e}")
+            self._finalize(job, status="error", error=f"Errore interno: {e}", error_code="internal_error")
         finally:
             try:
                 log_file.close()
@@ -477,21 +481,8 @@ class BurnerManager:
         """
         assert job.staging_dir
         staging_path = Path(job.staging_dir)
-        output_iso = staging_path / ".output.iso"
-        if output_iso.exists():
-            try:
-                output_iso.unlink()
-            except OSError:
-                pass
-
-        # Rimuovi i marker interni di staging.py così non finiscono nell'ISO.
-        for hidden in (".created", ".output.iso"):
-            p = staging_path / hidden
-            if p.exists() and p.name == ".created":
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+        output_iso = staging_path / staging.OUTPUT_ISO
+        output_iso.unlink(missing_ok=True)
 
         cmd = [
             "genisoimage",
@@ -499,26 +490,25 @@ class BurnerManager:
             "-r",                # Rock Ridge (POSIX, nomi lunghi Unix)
             "-iso-level", "3",   # singoli file > 4 GB ok (utile per DVD)
             "-V", job.iso_label or "BURNARR",
+            # I file interni della sessione restano dove sono, fuori dall'ISO.
+            "-x", str(staging_path / staging.MARKER),
+            "-x", str(output_iso),
             "-o", str(output_iso),
             str(job.staging_dir),
         ]
         log.info("Build ISO: %s", " ".join(cmd))
         log_file.write(f"$ {' '.join(cmd)}\n")
 
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=1,
-            universal_newlines=False,
-            preexec_fn=os.setsid,
-        )
+        proc = self._spawn(cmd)
+        if proc is None:
+            self._finalize(job, status="cancelled", error="Annullato dall'utente.")
+            return False
 
         buf = bytearray()
         last_publish = 0.0
         try:
             while True:
-                chunk = self._proc.stdout.read(256)
+                chunk = proc.stdout.read(256)
                 if not chunk:
                     break
                 buf.extend(chunk)
@@ -546,25 +536,19 @@ class BurnerManager:
                         self._publish(job.snapshot())
                         last_publish = now
         finally:
-            rc = self._proc.wait()
+            rc = proc.wait()
             log_file.write(f"\n[genisoimage exit code: {rc}]\n")
 
         if self._cancel_requested:
-            try:
-                output_iso.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._finalize(job, status="cancelled", error="Annullato dall'utente.")
             return False
 
         if rc != 0:
-            try:
-                output_iso.unlink(missing_ok=True)
-            except OSError:
-                pass
             self._finalize(
                 job,
                 status="error",
                 error=f"Creazione ISO fallita (codice {rc}). Vedi il log per i dettagli.",
+                error_code="iso_build_failed",
             )
             return False
 
@@ -643,7 +627,8 @@ class BurnerManager:
                         pass
                 return
 
-    def _friendly_error(self, job: BurnJob, rc: int) -> str:
+    def _friendly_error(self, job: BurnJob, rc: int) -> tuple[str, str]:
+        """Il codice e il messaggio di una masterizzazione fallita, dalla coda del log."""
         try:
             tail = Path(job.log_path).read_text(errors="replace").splitlines()[-30:]
             tail_text = "\n".join(tail).lower()
@@ -651,17 +636,17 @@ class BurnerManager:
             tail_text = ""
 
         if "no medium" in tail_text or "nomedium" in tail_text or "no disc" in tail_text:
-            return "Non vedo nessun disco nel masterizzatore. Hai inserito un CD o DVD vuoto?"
+            return "no_medium", "Non vedo nessun disco nel masterizzatore. Hai inserito un CD o DVD vuoto?"
         if "medium not blank" in tail_text or "not empty" in tail_text:
-            return "Il disco inserito non è vuoto. Inseriscine uno vergine."
+            return "medium_not_writable", "Il disco inserito non è vuoto. Inseriscine uno vergine."
         if "permission denied" in tail_text:
-            return (
+            return "permission_denied", (
                 "Permesso negato sul dispositivo. Controlla i permessi su "
                 f"{DRIVE_DEVICE} (potrebbe servire cap_add: SYS_RAWIO o privileged)."
             )
         if "input/output error" in tail_text:
-            return "Errore di I/O sul disco. Il disco potrebbe essere difettoso o sporco."
-        return f"Masterizzazione fallita (codice {rc}). Vedi il log per i dettagli."
+            return "medium_error", "Errore di I/O sul disco. Il disco potrebbe essere difettoso o sporco."
+        return "burn_failed", f"Masterizzazione fallita (codice {rc}). Vedi il log per i dettagli."
 
     def _verify(self, job: BurnJob, log_file) -> tuple[bool, str]:
         try:
@@ -706,30 +691,28 @@ class BurnerManager:
         *,
         status: str,
         error: Optional[str] = None,
+        error_code: Optional[str] = None,
     ) -> None:
         if job.status in ("done", "error", "cancelled"):
             # Già finalizzato (può capitare se _build_iso ha già chiamato _finalize).
             return
 
-        job.status = status
-        job.error = error
-        job.ended_at = time.time()
-        if status == "done":
-            job.progress = 100.0
-            job.message = "Masterizzazione completata con successo."
-        elif status == "cancelled":
-            job.message = "Masterizzazione annullata."
-        else:
-            job.message = error or "Errore durante la masterizzazione."
-
-        # Cleanup eventuale staging (file caricati + ISO temporanea).
+        # I file caricati spariscono solo a disco riuscito: dopo un errore o un annullamento si riprova senza
+        # ricaricarli.
         if job.staging_id:
             try:
-                staging.cleanup(job.staging_id)
+                if status == "done":
+                    staging.cleanup(job.staging_id)
+                else:
+                    staging.release(job.staging_id)
             except Exception:
-                log.exception("Cleanup staging fallita per %s", job.staging_id)
+                log.exception("Pulizia dello staging fallita per %s", job.staging_id)
 
-        duration = int((job.ended_at or 0) - (job.started_at or 0))
+        # Il disco nel drive è cambiato.
+        invalidate_status()
+
+        job.ended_at = time.time()
+        duration = int(job.ended_at - (job.started_at or job.ended_at))
         if job.history_id is not None:
             try:
                 history.finish_burn(
@@ -738,9 +721,22 @@ class BurnerManager:
                     status=status,
                     duration_sec=duration,
                     error=error,
+                    error_code=error_code,
                 )
             except Exception:
                 log.exception("Impossibile aggiornare lo storico")
+
+        # Lo stato finale per ultimo: da qui il drive è libero per un altro job.
+        job.error = error
+        job.error_code = error_code
+        if status == "done":
+            job.progress = 100.0
+            job.message = "Masterizzazione completata con successo."
+        elif status == "cancelled":
+            job.message = "Masterizzazione annullata."
+        else:
+            job.message = error or "Errore durante la masterizzazione."
+        job.status = status
 
         self._publish(job.snapshot())
 

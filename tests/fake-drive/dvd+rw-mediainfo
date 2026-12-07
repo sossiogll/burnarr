@@ -2,6 +2,7 @@
 # Finto dvd+rw-mediainfo: risponde secondo lo stato in $FAKE_DRIVE_DIR/state (vedi README.md).
 dir=${FAKE_DRIVE_DIR:-/fake}
 st=$(cat "$dir/state" 2>/dev/null)
+echo dvd+rw-mediainfo >> "$dir/calls"
 case "$st" in
   empty) echo ":-[ READ DISC INFORMATION failed with SK=2h/ASC=3Ah/ACQ=00h]: No medium found" >&2; exit 1;;
   cd-wodim|data-cd-wodim) echo ":-( non-DVD media mounted, exiting..." >&2; exit 1;;

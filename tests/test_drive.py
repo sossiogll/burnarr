@@ -33,3 +33,17 @@ def test_l_espulsione_svuota_il_drive(client, drive):
     assert client.post("/api/disc/eject").json() == {"ok": True}
     assert drive.state == "empty"
     assert client.get("/api/status").json()["drive"]["state"] == "empty"
+
+
+def test_lo_stato_del_drive_si_legge_una_volta_per_tutti(client, drive):
+    drive.insert("dvd")
+    for _ in range(5):
+        assert client.get("/api/status").json()["drive"]["state"] == "blank"
+    assert drive.reads == 1
+
+
+def test_dopo_l_espulsione_lo_stato_si_rilegge(client, drive):
+    drive.insert("dvd")
+    assert client.get("/api/status").json()["drive"]["state"] == "blank"
+    client.post("/api/disc/eject")
+    assert client.get("/api/status").json()["drive"]["state"] == "empty"

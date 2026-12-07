@@ -13,7 +13,8 @@ esegue. La CI fa lo stesso prima di pubblicare l'immagine: con un test rosso non
 ## Il masterizzatore simulato
 
 `fake-drive/` contiene script al posto di `dvd+rw-mediainfo`, `wodim`, `growisofs` ed `eject`. `conftest.py` li mette
-in testa al `PATH`; `genisoimage` e `isoinfo` restano quelli veri. Gli script rispondono secondo il file
+in testa al `PATH`; `genisoimage` e `isoinfo` restano quelli veri (`fake-drive/genisoimage` chiama quello vero, dopo una
+pausa se richiesta). Gli script rispondono secondo il file
 `$FAKE_DRIVE_DIR/state`, che contiene una parola:
 
 | Stato | Cosa simula |
@@ -26,13 +27,14 @@ in testa al `PATH`; `genisoimage` e `isoinfo` restano quelli veri. Gli script ri
 
 `growisofs` e `wodim` stampano il progresso come quelli veri, copiano l'immagine in `sr0` e passano allo stato `data-*`;
 `eject` torna a `empty`. Il device del drive (`DRIVE_DEVICE`) è il file `sr0`, così la verifica di burnarr rilegge
-davvero ciò che è stato "scritto".
+davvero ciò che è stato "scritto". Ogni lettura dello stato si aggiunge al file `$FAKE_DRIVE_DIR/calls`.
 
 | Variabile | Default | Uso |
 |---|---|---|
 | `FAKE_DRIVE_DIR` | `/fake` | cartella con `state` e `sr0` |
 | `FAKE_DRIVE_DELAY` | `0.5` | secondi fra due righe di progresso; nei test `0`, o di più per occupare il drive |
 | `FAKE_DRIVE_CORRUPT` | `0` | con `1`, `growisofs` scrive sbagliato il primo byte del disco |
+| `FAKE_ISO_DELAY` | `0` | secondi di attesa prima di creare l'ISO, per annullare un job in quella fase |
 
 Lo stesso simulatore serve a provare l'interfaccia a mano: si monta la cartella in un container di burnarr e si cambia
 lo stato scrivendo nel file. Se il file viene dal Mac (OrbStack), arriva nel container con qualche secondo di ritardo.
