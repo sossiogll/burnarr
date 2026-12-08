@@ -63,13 +63,17 @@
   }
 
   // ---------- API ----------
+  // Il server risponde agli errori con {"error": {"code", "message"}}.
+  function errorMessage(body, status) {
+    return (body && body.error && body.error.message) || `Errore ${status}`;
+  }
+
   async function api(path, opts = {}) {
     const resp = await fetch(path, opts);
     let body = null;
     try { body = await resp.json(); } catch { /* niente */ }
     if (!resp.ok) {
-      const msg = (body && body.error) || `Errore ${resp.status}`;
-      throw new Error(msg);
+      throw new Error(errorMessage(body, resp.status));
     }
     return body;
   }
@@ -282,8 +286,9 @@
         refreshFiles();
         setTimeout(() => { progEl.hidden = true; }, 2000);
       } else {
-        let msg = `Errore ${xhr.status}`;
-        try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
+        let body = null;
+        try { body = JSON.parse(xhr.responseText); } catch {}
+        const msg = errorMessage(body, xhr.status);
         infoEl.textContent = msg;
         toast('Upload fallito: ' + msg, 'error');
       }
@@ -660,8 +665,9 @@
             }
           } catch {}
         } else {
-          let msg = `Errore ${xhr.status}`;
-          try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
+          let body = null;
+          try { body = JSON.parse(xhr.responseText); } catch {}
+          const msg = errorMessage(body, xhr.status);
           toast(`Upload di "${relpath}" fallito: ${msg}`, 'error');
         }
         renderStaging();

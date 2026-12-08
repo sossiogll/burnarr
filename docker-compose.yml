@@ -8,8 +8,8 @@ services:
     networks:
       - homeserver
       - npm_net
-    ports:
-      - "8090:8000"
+    # Nessuna porta sull'host: burnarr si apre da burnarr.sossiogll.com, con il proxy che arriva a burnarr:8000 sulla
+    # rete npm_net, e i servizi lo chiamano per nome sulla rete Docker (ADR 0001 di burnarr, §6).
     devices:
       - "/dev/sr0:/dev/sr0"
     # wodim/growisofs accedono al device via SCSI generic; su molti kernel

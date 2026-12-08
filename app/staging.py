@@ -16,8 +16,12 @@ log = logging.getLogger(__name__)
 STAGING_ROOT = Path(os.environ.get("STAGING_DIR", "/data/staging"))
 STAGING_ROOT.mkdir(parents=True, exist_ok=True)
 
-# Una sessione abbandonata viene cancellata dopo 24h.
+# Una sessione abbandonata viene cancellata dopo 24h dall'ultimo uso (creazione, masterizzazione fallita).
 TTL_SECONDS = int(os.environ.get("STAGING_TTL", "86400"))
+
+# I file interni di una sessione, che non vanno nell'ISO.
+MARKER = ".created"
+OUTPUT_ISO = ".output.iso"
 
 _lock = threading.Lock()
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._\- ]+")
@@ -40,8 +44,28 @@ def create_session() -> str:
     sid = uuid.uuid4().hex[:12]
     d = STAGING_ROOT / sid
     d.mkdir(parents=True, exist_ok=False)
-    (d / ".created").write_text(str(int(time.time())))
+    _touch(d)
     return sid
+
+
+def _touch(d: Path) -> None:
+    (d / MARKER).write_text(str(int(time.time())))
+
+
+def claim(sid: str) -> Path:
+    """La sessione sta per essere usata: la pulizia non la tocca per altre TTL_SECONDS."""
+    with _lock:
+        d = session_dir(sid)
+        _touch(d)
+        return d
+
+
+def release(sid: str) -> None:
+    """Dopo una masterizzazione non riuscita: i file restano per riprovare, l'ISO temporanea no."""
+    with _lock:
+        d = session_dir(sid)
+        (d / OUTPUT_ISO).unlink(missing_ok=True)
+        _touch(d)
 
 
 def session_dir(sid: str) -> Path:
@@ -72,7 +96,7 @@ def list_files(sid: str) -> list[dict]:
     for p in sorted(d.rglob("*")):
         if not p.is_file():
             continue
-        if p.name == ".created":
+        if p.parent == d and p.name in (MARKER, OUTPUT_ISO):
             continue
         try:
             stat = p.stat()
@@ -142,6 +166,14 @@ def cleanup(sid: str) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _last_used(d: Path) -> float:
+    """Dal marcatore; senza marcatore leggibile (versioni precedenti, un crash) dalla data della cartella."""
+    try:
+        return int((d / MARKER).read_text().strip())
+    except (ValueError, OSError):
+        return d.stat().st_mtime
+
+
 def cleanup_stale() -> int:
     """Rimuove le sessioni scadute. Restituisce il numero di sessioni rimosse."""
     now = time.time()
@@ -150,15 +182,7 @@ def cleanup_stale() -> int:
         for d in STAGING_ROOT.glob("*"):
             if not d.is_dir():
                 continue
-            marker = d / ".created"
-            if not marker.is_file():
-                # senza marker: lascia stare
-                continue
-            try:
-                t = int(marker.read_text().strip())
-            except (ValueError, OSError):
-                continue
-            if now - t > TTL_SECONDS:
+            if now - _last_used(d) > TTL_SECONDS:
                 shutil.rmtree(d, ignore_errors=True)
                 removed += 1
     if removed:

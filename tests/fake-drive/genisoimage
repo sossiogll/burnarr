@@ -1,0 +1,4 @@
+#!/bin/sh
+# genisoimage vero, dopo una pausa di $FAKE_ISO_DELAY secondi: serve a cogliere un job mentre crea l'ISO.
+sleep "${FAKE_ISO_DELAY:-0}"
+exec /usr/bin/genisoimage "$@"

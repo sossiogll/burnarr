@@ -10,15 +10,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException
 
 from . import disc, history, staging
-from .auth import require_auth
-from .burner import BurnerError, manager
-from .drive import eject_drive, get_drive_status
+from .auth import check_configured, require_auth
+from .burner import manager
+from .drive import eject_drive, read_status
+from .errors import BurnarrError
 
 # ---------- Logging ----------
 
@@ -37,18 +40,38 @@ MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "9000"))
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+# Le sessioni scadute si tolgono anche senza un riavvio.
+CLEANUP_INTERVAL_SECONDS = 15 * 60
+
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 # ---------- App ----------
 
+async def _clean_staging_periodically() -> None:
+    while True:
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(staging.cleanup_stale)
+        except Exception:
+            log.exception("Pulizia periodica dello staging fallita")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    check_configured()
     history.init_db()
+    interrupted = manager.close_interrupted()
+    if interrupted:
+        log.warning("Chiuse %d masterizzazioni interrotte da un riavvio", interrupted)
     staging.cleanup_stale()
     manager.attach_loop(asyncio.get_running_loop())
+    cleaner = asyncio.create_task(_clean_staging_periodically())
     log.info("Burnarr avviato (drive=%s)", os.environ.get("DRIVE_DEVICE", "/dev/sr0"))
-    yield
+    try:
+        yield
+    finally:
+        cleaner.cancel()
 
 
 app = FastAPI(title="Burnarr", lifespan=lifespan)
@@ -85,7 +108,7 @@ def _resolve_source(rel_path: str) -> Path:
     try:
         candidate.relative_to(base_resolved)
     except ValueError:
-        raise HTTPException(status_code=400, detail="Percorso non valido.")
+        raise BurnarrError("invalid_request", "Percorso non valido.")
     return candidate
 
 
@@ -140,7 +163,7 @@ async def api_status(_user: str = Depends(require_auth)):
             "device": os.environ.get("DRIVE_DEVICE", "/dev/sr0"),
         }
     else:
-        drive_dict = get_drive_status().to_dict()
+        drive_dict = (await asyncio.to_thread(read_status)).to_dict()
     return {"drive": drive_dict, "job": job}
 
 
@@ -156,12 +179,11 @@ async def api_upload(
     _user: str = Depends(require_auth),
 ):
     if not file.filename:
-        raise HTTPException(status_code=400, detail="Nessun file ricevuto.")
+        raise BurnarrError("invalid_request", "Nessun file ricevuto.")
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in ALLOWED_EXT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Estensione non supportata. Ammesse: {', '.join(sorted(ALLOWED_EXT))}",
+        raise BurnarrError(
+            "invalid_request", f"Estensione non supportata. Ammesse: {', '.join(sorted(ALLOWED_EXT))}"
         )
 
     safe = _safe_filename(file.filename)
@@ -189,16 +211,13 @@ async def api_upload(
                 if written > max_bytes:
                     out.close()
                     dest.unlink(missing_ok=True)
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File troppo grande (limite {MAX_UPLOAD_MB} MB).",
-                    )
+                    raise BurnarrError("file_too_large", f"File troppo grande (limite {MAX_UPLOAD_MB} MB).")
                 out.write(chunk)
-    except HTTPException:
+    except BurnarrError:
         raise
     except Exception as e:
         dest.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"Upload fallito: {e}") from e
+        raise BurnarrError("internal_error", f"Upload fallito: {e}") from e
     finally:
         await file.close()
 
@@ -216,30 +235,22 @@ async def api_burn(
 ):
     source_rel = payload.get("source_path")
     if not isinstance(source_rel, str) or not source_rel:
-        raise HTTPException(status_code=400, detail="source_path mancante.")
+        raise BurnarrError("invalid_request", "source_path mancante.")
     speed = str(payload.get("speed", "auto"))
     verify = bool(payload.get("verify", False))
     eject = bool(payload.get("eject", True))
 
     if speed not in ("auto", "4", "8", "16", "max"):
-        raise HTTPException(status_code=400, detail="Velocità non valida.")
+        raise BurnarrError("invalid_request", "Velocità non valida.")
 
     source_abs = _resolve_source(source_rel)
     if not source_abs.is_file():
-        raise HTTPException(status_code=404, detail="File sorgente non trovato.")
+        raise BurnarrError("not_found", "File sorgente non trovato.")
 
-    try:
-        snap = manager.start(
-            source_path=str(source_abs),
-            speed=speed,
-            verify=verify,
-            eject=eject,
-        )
-    except BurnerError as e:
-        if "già in corso" in str(e):
-            raise HTTPException(status_code=409, detail=str(e)) from e
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
+    # Fuori dall'event loop: legge il drive, e può attendere una lettura in corso.
+    snap = await asyncio.to_thread(
+        manager.start, source_path=str(source_abs), speed=speed, verify=verify, eject=eject
+    )
     return {"job": snap}
 
 
@@ -247,7 +258,7 @@ async def api_burn(
 async def api_burn_cancel(_user: str = Depends(require_auth)):
     ok = manager.cancel()
     if not ok:
-        raise HTTPException(status_code=409, detail="Nessuna masterizzazione in corso.")
+        raise BurnarrError("no_job", "Nessuna masterizzazione in corso.")
     return {"ok": True}
 
 
@@ -289,10 +300,10 @@ async def api_history(_user: str = Depends(require_auth)):
 async def api_history_log(burn_id: int, _user: str = Depends(require_auth)):
     burn = history.get_burn(burn_id)
     if not burn:
-        raise HTTPException(status_code=404, detail="Record non trovato.")
+        raise BurnarrError("not_found", "Record non trovato.")
     log_path = burn.get("log_path")
     if not log_path or not os.path.isfile(log_path):
-        raise HTTPException(status_code=404, detail="Log non disponibile.")
+        raise BurnarrError("not_found", "Log non disponibile.")
     return FileResponse(log_path, media_type="text/plain", filename=f"burn-{burn_id}.log")
 
 
@@ -301,18 +312,15 @@ async def api_history_log(burn_id: int, _user: str = Depends(require_auth)):
 @app.get("/api/disc/browse")
 async def api_disc_browse(_user: str = Depends(require_auth)):
     if manager.is_busy():
-        raise HTTPException(status_code=409, detail="Drive occupato dalla masterizzazione.")
-    drive = get_drive_status()
+        raise BurnarrError("drive_busy", "Drive occupato dalla masterizzazione.")
+    drive = await asyncio.to_thread(read_status)
     if drive.state != "has_data":
-        raise HTTPException(
-            status_code=400,
-            detail="Nessun disco con dati nel drive.",
-        )
+        raise BurnarrError("no_medium", "Nessun disco con dati nel drive.")
     try:
         entries = disc.list_disc()
         volume = disc.get_volume_info()
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Impossibile leggere il disco: {e}") from e
+        raise BurnarrError("drive_error", f"Impossibile leggere il disco: {e}") from e
 
     files = [e.to_dict() for e in entries if not e.is_dir]
     dirs = sorted({e.parent for e in entries})
@@ -329,22 +337,22 @@ async def api_disc_browse(_user: str = Depends(require_auth)):
 @app.post("/api/disc/eject")
 async def api_disc_eject(_user: str = Depends(require_auth)):
     if manager.is_busy():
-        raise HTTPException(status_code=409, detail="Drive occupato dalla masterizzazione.")
-    ok = eject_drive()
+        raise BurnarrError("drive_busy", "Drive occupato dalla masterizzazione.")
+    ok = await asyncio.to_thread(eject_drive)
     if not ok:
-        raise HTTPException(status_code=500, detail="Espulsione fallita. Riprova.")
+        raise BurnarrError("drive_error", "Espulsione fallita. Riprova.")
     return {"ok": True}
 
 
 @app.get("/api/disc/file")
 async def api_disc_file(path: str, _user: str = Depends(require_auth)):
     if manager.is_busy():
-        raise HTTPException(status_code=409, detail="Drive occupato dalla masterizzazione.")
+        raise BurnarrError("drive_busy", "Drive occupato dalla masterizzazione.")
     if not path or not path.startswith("/") or ".." in path.split("/"):
-        raise HTTPException(status_code=400, detail="Percorso non valido.")
-    drive = get_drive_status()
+        raise BurnarrError("invalid_request", "Percorso non valido.")
+    drive = await asyncio.to_thread(read_status)
     if drive.state != "has_data":
-        raise HTTPException(status_code=400, detail="Nessun disco nel drive.")
+        raise BurnarrError("no_medium", "Nessun disco nel drive.")
 
     filename = os.path.basename(path) or "file"
     safe_filename = filename.replace('"', "_")
@@ -352,7 +360,7 @@ async def api_disc_file(path: str, _user: str = Depends(require_auth)):
     try:
         stream = disc.extract_file(path)
     except RuntimeError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise BurnarrError("drive_error", str(e)) from e
 
     def gen():
         try:
@@ -382,7 +390,7 @@ async def staging_info(sid: str, _user: str = Depends(require_auth)):
     try:
         files = staging.list_files(sid)
     except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Sessione non trovata.")
+        raise BurnarrError("not_found", "Sessione non trovata.")
     return {"staging_id": sid, "files": files, "total_size": sum(f["size"] for f in files)}
 
 
@@ -396,7 +404,7 @@ async def staging_upload(
     try:
         staging.session_dir(sid)
     except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Sessione non trovata.")
+        raise BurnarrError("not_found", "Sessione non trovata.")
 
     name = relpath or file.filename or "file"
     session_root = staging.session_dir(sid)
@@ -414,16 +422,13 @@ async def staging_upload(
                 if written > max_bytes:
                     out.close()
                     dest.unlink(missing_ok=True)
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File troppo grande (limite {MAX_UPLOAD_MB} MB).",
-                    )
+                    raise BurnarrError("file_too_large", f"File troppo grande (limite {MAX_UPLOAD_MB} MB).")
                 out.write(chunk)
-    except HTTPException:
+    except BurnarrError:
         raise
     except Exception as e:
         dest.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"Upload fallito: {e}") from e
+        raise BurnarrError("internal_error", f"Upload fallito: {e}") from e
     finally:
         await file.close()
 
@@ -442,9 +447,9 @@ async def staging_delete_file(sid: str, name: str, _user: str = Depends(require_
     try:
         staging.session_dir(sid)
     except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Sessione non trovata.")
+        raise BurnarrError("not_found", "Sessione non trovata.")
     if not staging.remove_file(sid, name):
-        raise HTTPException(status_code=404, detail="File non trovato.")
+        raise BurnarrError("not_found", "File non trovato.")
     files = staging.list_files(sid)
     return {"files": files, "total_size": sum(f["size"] for f in files)}
 
@@ -459,34 +464,46 @@ async def staging_delete(sid: str, _user: str = Depends(require_auth)):
 async def api_burn_from_files(payload: dict, _user: str = Depends(require_auth)):
     sid = payload.get("staging_id")
     if not isinstance(sid, str) or not sid:
-        raise HTTPException(status_code=400, detail="staging_id mancante.")
+        raise BurnarrError("invalid_request", "staging_id mancante.")
     label = str(payload.get("label", "BURNARR")).strip() or "BURNARR"
     speed = str(payload.get("speed", "auto"))
     verify = bool(payload.get("verify", False))
     eject = bool(payload.get("eject", True))
 
     if speed not in ("auto", "4", "8", "16", "max"):
-        raise HTTPException(status_code=400, detail="Velocità non valida.")
+        raise BurnarrError("invalid_request", "Velocità non valida.")
 
-    try:
-        snap = manager.start_from_staging(
-            staging_id=sid,
-            label=label,
-            speed=speed,
-            verify=verify,
-            eject=eject,
-        )
-    except BurnerError as e:
-        if "già in corso" in str(e):
-            raise HTTPException(status_code=409, detail=str(e)) from e
-        raise HTTPException(status_code=400, detail=str(e)) from e
+    snap = await asyncio.to_thread(
+        manager.start_from_staging, staging_id=sid, label=label, speed=speed, verify=verify, eject=eject
+    )
     return {"job": snap}
+
+
+# ---------- Errori: sempre {"error": {"code", "message"}} ----------
+
+def _error_response(err: BurnarrError) -> JSONResponse:
+    headers = {"WWW-Authenticate": "Basic"} if err.code == "unauthorized" else None
+    return JSONResponse(status_code=err.status, content=err.to_dict(), headers=headers)
+
+
+@app.exception_handler(BurnarrError)
+async def burnarr_error_handler(_request: Request, exc: BurnarrError):
+    return _error_response(exc)
+
+
+# Gli errori del framework: credenziali assenti, rotte e metodi che non esistono.
+_FRAMEWORK_CODES = {401: "unauthorized", 404: "not_found"}
 
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(_request: Request, exc: HTTPException):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"error": exc.detail},
-        headers=getattr(exc, "headers", None) or {},
-    )
+    code = _FRAMEWORK_CODES.get(exc.status_code, "invalid_request" if exc.status_code < 500 else "internal_error")
+    err = BurnarrError(code, str(exc.detail))
+    response = _error_response(err)
+    response.status_code = exc.status_code
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_request: Request, exc: RequestValidationError):
+    return _error_response(BurnarrError("invalid_request", "Richiesta non valida."))

@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import asdict, dataclass
 from typing import Optional
 
@@ -224,8 +226,8 @@ def _detect_cd_status() -> DriveStatus:
     )
 
 
-def get_drive_status() -> DriveStatus:
-    """Restituisce lo stato corrente del drive."""
+def _probe() -> DriveStatus:
+    """Interroga il drive. Si passa da `read_status`, che non sovrappone due letture."""
     if not os.path.exists(DRIVE_DEVICE):
         return DriveStatus(
             state="error",
@@ -260,23 +262,49 @@ def get_drive_status() -> DriveStatus:
     return _detect_cd_status()
 
 
+# Ogni lettura apre il device: chi chiede lo stato entro STATUS_MAX_AGE secondi riceve l'ultima lettura, e due
+# letture non si sovrappongono mai (con la masterizzazione o fra loro davano "Device or resource busy").
+STATUS_MAX_AGE = 2.0
+_status_lock = threading.Lock()
+_last_status: Optional[tuple[float, DriveStatus]] = None
+
+
+def read_status(max_age: float = STATUS_MAX_AGE) -> DriveStatus:
+    """Lo stato del drive, letto al massimo `max_age` secondi fa. Con `max_age=0` lo rilegge."""
+    global _last_status
+    with _status_lock:
+        if _last_status and time.monotonic() - _last_status[0] <= max_age:
+            return _last_status[1]
+        status = _probe()
+        _last_status = (time.monotonic(), status)
+        return status
+
+
+def invalidate_status() -> None:
+    """Il disco è cambiato (espulso, scritto): la prossima richiesta rilegge il drive."""
+    global _last_status
+    with _status_lock:
+        _last_status = None
+
+
 def eject_drive(retries: int = 4, delay: float = 1.0) -> bool:
-    """Espelle il disco. Ritenta in caso di "Device or resource busy" che è
-    tipicamente causato dal polling dello stato che apre il device per qualche
-    decina di millisecondi."""
-    import time as _time
+    """Espelle il disco. Non si sovrappone alle letture dello stato; ritenta se il device è comunque occupato
+    ("Device or resource busy")."""
+    global _last_status
     if not shutil.which("eject"):
         log.warning("Comando 'eject' non disponibile nel container")
         return False
     last_err = ""
     for attempt in range(1, retries + 1):
-        rc, _, err = _run(["eject", DRIVE_DEVICE], timeout=15)
+        with _status_lock:
+            rc, _, err = _run(["eject", DRIVE_DEVICE], timeout=15)
+            _last_status = None
         if rc == 0:
             if attempt > 1:
                 log.info("Eject riuscito al tentativo %d", attempt)
             return True
         last_err = (err or "").strip()
         log.info("Eject tentativo %d/%d fallito: %s", attempt, retries, last_err)
-        _time.sleep(delay)
+        time.sleep(delay)
     log.warning("Eject fallito definitivamente: %s", last_err)
     return False
