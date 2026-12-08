@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.6
-FROM python:3.12-slim
+FROM python:3.12-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -36,6 +36,17 @@ RUN pip install -r requirements.txt
 COPY app/ ./app/
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
+
+# Test: questa immagine più pytest e i test (tests/README.md). Non si pubblica.
+FROM base AS test
+COPY requirements-dev.txt pytest.ini ./
+RUN pip install -r requirements-dev.txt
+COPY tests/ ./tests/
+USER nobody
+ENTRYPOINT ["python", "-m", "pytest"]
+
+# Immagine pubblicata: l'ultimo stage, quello che si costruisce senza --target.
+FROM base
 
 EXPOSE 8000
 

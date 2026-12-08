@@ -1,0 +1,18 @@
+#!/bin/sh
+# Finto wodim: -atip e -toc secondo lo stato; altrimenti "scrive" l'immagine (ultimo argomento) nel device finto.
+dir=${FAKE_DRIVE_DIR:-/fake}
+delay=${FAKE_DRIVE_DELAY:-0.5}
+st=$(cat "$dir/state" 2>/dev/null)
+for a in "$@"; do case "$a" in
+  -atip) case "$st" in empty) echo "wodim: No disk / Wrong disk!" >&2; exit 255;; *) echo "ATIP info from disk:"; echo "  Is not erasable"; exit 0;; esac;;
+  -toc) case "$st" in data-*) echo "first: 1 last: 1"; echo "track:   1 lba:         0 (        0) 00:02:00 adr: 1 control: 4 mode: 1"; exit 0;; *) echo "wodim: Cannot read TOC header" >&2; exit 255;; esac;;
+esac; done
+for last; do :; done
+mb=$(( ($(stat -c %s "$last") + 1048575) / 1048576 )); [ $mb -lt 1 ] && mb=1
+i=0
+while [ $i -le 20 ]; do
+  w=$(( mb * i / 20 ))
+  printf 'Track 01: %4d of %4d MB written (fifo 100%%) [buf  99%%]  16.0x.\r' $w $mb
+  sleep "$delay"; i=$((i+1))
+done
+echo; cp "$last" "$dir/sr0"; echo data-cd-wodim > "$dir/state"; exit 0

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Finto growisofs: stampa il progresso come quello vero, poi "scrive" l'immagine nel device finto.
+dir=${FAKE_DRIVE_DIR:-/fake}
+delay=${FAKE_DRIVE_DELAY:-0.5}
+for a; do case "$a" in *=*) img="${a#*=}";; esac; done
+sz=$(stat -c %s "$img"); i=1
+while [ $i -le 20 ]; do
+  b=$(( sz * i / 20 ))
+  printf '%11d/%d (%4.1f%%) @3.9x, remaining 0:%02d RBU 100.0%% UBU  99.8%%\n' $b $sz $(( i * 5 )) $(( 20 - i ))
+  sleep "$delay"; i=$((i+1))
+done
+cp "$img" "$dir/sr0"
+# Con FAKE_DRIVE_CORRUPT=1 il primo byte scritto è sbagliato: la verifica deve accorgersene.
+[ "${FAKE_DRIVE_CORRUPT:-0}" = 1 ] && printf '\377' | dd of="$dir/sr0" bs=1 conv=notrunc 2>/dev/null
+echo data-dvd > "$dir/state"; exit 0
